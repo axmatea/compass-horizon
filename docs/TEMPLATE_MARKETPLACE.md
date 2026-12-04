@@ -19,32 +19,49 @@ opaque iframe. Network access, form submission, remote resources and external
 framing are blocked. Demo selections and records stay in memory and reset on
 reload. Venue reviews a local selection; it never books a real appointment.
 
-Public read-only API:
+Storefront API:
 
-- `GET /api/templates` returns the catalog and `purchasesEnabled:false`.
+- `GET /api/templates` returns the catalog and the current purchase availability.
 - `GET /api/templates/:id` returns the allowlisted product.
 - `GET` or `HEAD /api/templates/:id/preview` serves the isolated real preview.
-- `POST /api/templates/:id/checkout` returns `503 purchases_not_enabled`.
+- `GET /api/templates/terms` returns the configured purchase and license terms.
+- `POST /api/templates/:id/checkout` creates a one-time Stripe Checkout session for a signed-in owner. It requires an idempotency key and the accepted terms version.
+- `GET /api/templates/:id/purchase` returns only the current owner's order status.
+- `GET /api/templates/:id/download` sends the family ZIP to its paid owner. The mobile ZIP includes both browser and iOS/Android source editions.
+- `POST /api/templates/webhook` verifies Stripe signatures against the raw body. Only confirmed paid sessions authorize downloads. Full refunds and disputes revoke future downloads.
 
-Checkout remains closed even if the existing credit/subscription billing
-configuration changes. Client prices, external redirect URLs and supplied
-purchase flags cannot create charges or grant downloads. Paid-source download
-routes are absent. Catalog prices are `null`; no prices, orders, customer counts,
-reviews, sales or commercial licenses are invented.
+The dedicated template ledger is independent of credit and subscription billing.
+Server settings control the price and return URLs. The browser's post-payment
+redirect only returns the buyer to their product. The account store keeps the
+accepted license for each order and applies duplicate Stripe events idempotently.
 
-`marketplace/delivery.mjs` prepares deterministic source bundles internally. It
-does not make them publicly downloadable or imply that a purchase occurred.
-Preview-only license notices explicitly leave commercial terms unapproved.
-Delivery source is outside Vite's public assets; only catalog metadata and the
-storefront UI are client-bundled.
+`marketplace/delivery.mjs` prepares deterministic source bundles. Author previews
+retain their preview-only notices. Purchased packages contain the terms snapshot
+from the order. Delivery source stays outside Vite's public assets.
 
-Payments stay off. Selling will require founder-approved prices and license /
-refund terms, a verified merchant, a dedicated template-order and entitlement
-flow, verified Stripe webhooks, protected delivery and an end-to-end purchase
-test. The existing build-credit ledger is not a template ownership ledger.
+## Activation
 
-Pricing research: the official Framer marketplace lists free and paid templates,
-including individual offers at $29, $59, $79 and $149 as checked on 18 November
-2026: <https://www.framer.com/marketplace/templates/>. A possible COMPASS launch
-offer is $29 per website and $59 per mobile family (web + iOS/Android source),
-one-time. This is a proposal only, not approved or displayed as a live price.
+The founder approved one-time prices of **$29 USD** per website and **$59 USD**
+per mobile family. Use the following approved terms for the launch configuration.
+
+> A purchase grants the buyer a license to modify and use the supplied source in one project of their own or one client project, including commercial projects. Redistribution or resale of the source as a template is prohibited. Send refund requests to info@aimedia.global. Your rights under applicable law are preserved.
+
+Use `COMPASS_TEMPLATE_CHECKOUT_MODE=test` for an isolated staging account store.
+For production use `live` only after completing test-mode Checkout with the
+official Stripe sandbox and verifying the site's paid fulfillment. Each account
+store binds to a single merchant and mode. Before enabling on production, verify
+that `https://mycompass.world/api/templates/webhook` is registered in the same
+live Stripe merchant account and accepts signed snapshot events.
+
+The destination subscribes to `checkout.session.completed`,
+`checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`,
+`checkout.session.expired`, `charge.refunded`, and `charge.dispute.created`.
+Keep the restricted key and destination signing secret in protected Railway
+settings. The service needs account read, Checkout Session read/write, and
+Charge read for dispute validation. `compass/.env.example` lists the variable
+names. Set checkout mode to `off` to pause new sales. Keep the merchant and
+webhook credentials configured so existing orders continue receiving updates.
+
+[Stripe Checkout fulfillment](https://docs.stripe.com/checkout/fulfillment) and
+[Stripe webhook setup](https://docs.stripe.com/webhooks) describe the external
+steps and test-mode behavior.

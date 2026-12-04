@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFile} from 'node:fs/promises'
 import {DRAFT_KEY,DRAFT_TTL,readDraft,writeDraft,clearDraft,onboardingIntent,normalizePreferences,validPrompt,draftCanAutoBuild,disarmDraft} from '../src/create/draft.mjs'
-import {createAccountApi,normalizeAccountConfig,allowedEmail,safeSocialRedirect,AccountRequestError,accountErrorText,isAccountChanged,resolveCreateEntry,ACCOUNT_REAUTH_PATH} from '../src/create/flow.mjs'
+import {createAccountApi,normalizeAccountConfig,allowedEmail,safeSocialRedirect,AccountRequestError,accountErrorText,isAccountChanged,resolveCreateEntry,ACCOUNT_REAUTH_PATH,templatePurchaseId} from '../src/create/flow.mjs'
 import {accountEntry} from '../src/create/manage.mjs'
 
 const at = Date.parse('2026-11-13T12:00:00Z')
@@ -24,6 +24,29 @@ test('returning sign-in and preferences routes do not require or invent a genera
   assert.deepEqual(resolveCreateEntry({search:'?edit=1',config,signedIn:true}),{mode:'profile',step:'onboarding'})
   assert.deepEqual(resolveCreateEntry({search:'?edit=1&redirect=https://example.com',config,signedIn:true}),{mode:'profile',step:'onboarding'})
   assert.deepEqual(resolveCreateEntry({config,signedIn:true}),{mode:'project',step:'prompt'})
+})
+
+test('template sign-in preserves a pending draft and only returns to a known template', async () => {
+  const search = '?signin=1&templatePurchase=field'
+  const config = { enabled: true, configured: true }
+  assert.equal(templatePurchaseId(search), 'field')
+  assert.equal(templatePurchaseId(search + '&templatePurchase=venue'), null)
+  assert.equal(templatePurchaseId('?templatePurchase=https://other.test'), null)
+  assert.deepEqual(resolveCreateEntry({ search, config, hasDraft: true }), { mode: 'signin', step: 'auth' })
+  assert.deepEqual(resolveCreateEntry({ search, config, hasDraft: true, signedIn: true }), { mode: 'signin', step: 'template' })
+  const calls = []
+  const api = createAccountApi({
+    origin: 'https://preview.example', purchaseTemplateId: templatePurchaseId(search),
+    fetch: async (path, options) => {
+      calls.push({ path, body: JSON.parse(options.body) })
+      return Response.json({})
+    },
+  })
+  api.setReturnMode('signin')
+  await api.social('google')
+  await api.signUp({ email: 'buyer@example.test', password: 'Synthetic password only 123!' })
+  assert.equal(calls[0].body.callbackURL, 'https://preview.example/create?signin=1&templatePurchase=field')
+  assert.equal(calls[1].body.callbackURL, 'https://preview.example/create?view=verify&templatePurchase=field')
 })
 
 test('a pending idea retains its creation flow and accounts-off visitors never see an empty sign-in screen', () => {

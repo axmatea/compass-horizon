@@ -12,6 +12,7 @@ import { createAccountAuth,isAccountDatabaseAsset,accountClientAddress } from '.
 import { createAccountApi } from './account/http.mjs';
 import { createCrmPreviewRenderer } from './generation/crm/preview.mjs';
 import {handleTemplateRequest} from './marketplace/http.mjs';
+import {createTemplatePurchases} from './marketplace/purchases.mjs';
 import {inspectStorage} from './account/storage.mjs';
 import {createBackupService} from './account/backup.mjs';
 import {startBackupSchedule} from './account/backup-scheduler.mjs';
@@ -38,7 +39,7 @@ async function readJson(req) {
   catch { return { error: 'bad_json' }; }
 }
 
-export function createCompassServer({ env = process.env, fetchImpl = fetch,accountRateNow=Date.now } = {}) {
+export function createCompassServer({ env = process.env, fetchImpl = fetch,accountRateNow=Date.now,templateStripe } = {}) {
   // A stored provider key is not consent to enable generation. The public
   // application stays on prepared examples until live mode is explicit.
   env = { ...env, COMPASS_DEMO_MODE: env.COMPASS_DEMO_MODE === 'live' ? 'live' : 'examples' };
@@ -60,8 +61,9 @@ export function createCompassServer({ env = process.env, fetchImpl = fetch,accou
   };
   const site = createSiteBuilder({ env, fetchImpl });
   const accounts = createAccountAuth({env});
+  const purchases = createTemplatePurchases({accounts,env,stripe:templateStripe});
   const crmPreview = createCrmPreviewRenderer(root);
-  const accountApi = createAccountApi({auth:accounts,env,fetchImpl,rateLimitNow:accountRateNow,crmPreview});
+  const accountApi = createAccountApi({auth:accounts,env,fetchImpl,rateLimitNow:accountRateNow,crmPreview,purchases});
   let backups,backupSchedule;
   const backupStartup=(async()=>{
     await accounts.ready;
@@ -116,7 +118,7 @@ export function createCompassServer({ env = process.env, fetchImpl = fetch,accou
           revision: env.RAILWAY_GIT_COMMIT_SHA || env.COMPASS_REVISION || 'local' }); return;
       }
       if (pathname === '/api/config' && req.method === 'GET') { json(200, { demoVideoUrl: demoVideoUrl(env) }); return; }
-      if(handleTemplateRequest(req,res,url))return;
+      if(await handleTemplateRequest(req,res,url,purchases))return;
       if (await accounts.handleNode(req,res)) return;
       if (await accountApi(req,res)) return;
       if (pathname === '/api/early-access') {

@@ -47,8 +47,8 @@ class Element {
   close() { this.open = false }
 }
 
-function fixture({ url = 'https://mycompass.world/', request, mobile = false, draftStorage, replaceIdea = true } = {}) {
-  const calls = [], timers = new Map(), intersections = []
+function fixture({ url = 'https://mycompass.world/', request, commerce, mobile = false, draftStorage, replaceIdea = true } = {}) {
+  const calls = [], commerceCalls = [], timers = new Map(), intersections = []
   let timerId = 0, clock = 0, currentURL = new URL(url)
   const doc = new Element('document', null); doc.doc = doc; doc.body = new Element('body', doc); doc.body.style.overflow = 'auto'; doc.append(doc.body)
   doc.createElement = tag => new Element(tag, doc)
@@ -67,6 +67,8 @@ function fixture({ url = 'https://mycompass.world/', request, mobile = false, dr
   const search = doc.getElementById('template-search'); search.focus()
   const view = new Element('window', doc)
   view.location = { get href() { return currentURL.href }, get search() { return currentURL.search }, replace(path) { view.replaced = path }, assign(path) { view.assigned = path } }
+  let checkoutSequence = 0
+  view.crypto = { randomUUID: () => 'synthetic-checkout-key-' + ++checkoutSequence }
   view.confirm = () => replaceIdea
   const entries = [{ url: currentURL.href, state: null }]; let position = 0
   view.history = {
@@ -86,7 +88,14 @@ function fixture({ url = 'https://mycompass.world/', request, mobile = false, dr
   }
   view.ResizeObserver = class { observe() {} disconnect() {} }
   view.matchMedia = () => ({ matches: mobile })
-  const fetch = async (path, options) => { calls.push({ path, options }); return request ? request(path, options) : new Response(null, { headers: { 'content-type': 'text/html; charset=utf-8' } }) }
+  const fetch = async (path, options) => {
+    if (!path.endsWith('/preview')) {
+      commerceCalls.push({ path, options })
+      return commerce ? commerce(path, options) : Response.json({ templates: TEMPLATE_CATALOG, purchasesEnabled: false })
+    }
+    calls.push({ path, options })
+    return request ? request(path, options) : new Response(null, { headers: { 'content-type': 'text/html; charset=utf-8' } })
+  }
   const context = { URL, URLSearchParams, AbortController, TEMPLATE_CATALOG, getTemplate, filterTemplates, validPrompt,
     readDraft: () => readDraft({ storage: draftStorage }),
     writeDraft: value => writeDraft(value, { storage: draftStorage }), MOBILE_PLATFORMS, globalThis: {} }
@@ -98,7 +107,7 @@ function fixture({ url = 'https://mycompass.world/', request, mobile = false, dr
   const reveal = async id => { const node = card(id); for (const observer of intersections) if (observer.targets.has(node)) observer.callback([{ target: node, isIntersecting: true }]); await flush() }
   const flush = () => new Promise(resolve => setImmediate(resolve))
   const advance = async milliseconds => { clock += milliseconds; for (const [id, timer] of [...timers]) if (timer.at <= clock) { timers.delete(id); timer.work() } await flush() }
-  return { api, doc, view, calls, entries, timers, search, elements, byClass, card, reveal, flush, advance, get url() { return currentURL } }
+  return { api, doc, view, calls, commerceCalls, entries, timers, search, elements, byClass, card, reveal, flush, advance, get url() { return currentURL } }
 }
 
 test('homepage keeps the exact idea in session storage and routes by the chosen project type', async () => {
@@ -224,8 +233,10 @@ test('mobile formats show an interactive mobile web preview and honest native-so
   assert.match(stage.textContent, /Source project for iOS and Android\. Device builds are not verified\./)
   assert.equal(ui.calls.length, 1, 'native format info never loads a fake emulator')
   assert.equal(ui.byClass('market-purchase').disabled, true)
-  assert.equal(ui.byClass('market-purchase-note').textContent, 'Purchases open soon.')
-  assert.doesNotMatch(ui.byClass('market-detail').textContent, /App Store.ready|\$\d|Buy now|Download source/i)
+  assert.equal(ui.byClass('market-purchase-note').textContent, 'Purchases are currently unavailable.')
+  assert.equal(ui.byClass('market-download').hidden, true)
+  assert.equal(ui.byClass('market-purchase-consent').hidden, true)
+  assert.doesNotMatch(ui.byClass('market-detail').textContent, /App Store.ready|\$\d|Buy now/i)
   await ui.byClass('market-native').children.find(node => node.tagName === 'BUTTON').fire('click'); await ui.flush()
   assert.equal(ui.calls.length, 2); assert.equal(ui.doc.activeElement.dataset.format, 'mobile-web')
   ui.api.destroy()
@@ -303,4 +314,96 @@ test('legacy app-start navigation redirects before mounting cards or making requ
   const ui = fixture({ url: 'https://mycompass.world/?start=app' })
   assert.equal(ui.api, null); assert.equal(ui.view.replaced, '/demo?start=app')
   assert.equal(ui.calls.length, 0); assert.equal(ui.doc.getElementById('template-catalog').children.length, 0)
+})
+
+const termsVersion = 'a'.repeat(64)
+const configuredCatalog = {
+  purchasesEnabled: true, purchaseMode: 'test', termsUrl: '/api/templates/terms', termsVersion,
+  templates: TEMPLATE_CATALOG.map(template => ({
+    ...template, price: { currency: 'usd', amountMinor: template.kind === 'mobile' ? 5900 : 2900 }, purchaseEnabled: true,
+  })),
+}
+
+test('priced cards open the purchase dialog and route anonymous buyers back through account sign-in', async () => {
+  const ui = fixture({ commerce: path => path === '/api/templates'
+    ? Response.json(configuredCatalog) : Response.json({ error: 'sign_in_required' }, { status: 401 }) })
+  await ui.flush()
+  assert.equal(ui.card('atlas').all().find(node => node.className === 'market-card-buy').textContent, 'Buy · $29')
+  const buy = ui.card('pulse').all().find(node => node.className === 'market-card-buy')
+  assert.equal(buy.textContent, 'Buy · $59')
+  await buy.fire('click')
+  await ui.flush()
+  assert.equal(ui.byClass('market-purchase').textContent, 'Sign in to buy')
+  await ui.byClass('market-purchase').fire('click')
+  assert.equal(ui.view.assigned, '/create?signin=1&templatePurchase=pulse')
+  assert.ok(ui.commerceCalls.every(call => call.options.method === 'GET'))
+  ui.api.destroy()
+})
+
+test('checkout requires the exact current terms, retries with one key and only opens hosted Stripe', async () => {
+  let resolveCheckout
+  let checkouts = 0
+  const ui = fixture({ commerce: path => {
+    if (path === '/api/templates') return Response.json(configuredCatalog)
+    if (path.endsWith('/purchase')) return Response.json({ owned: false, status: 'available' })
+    checkouts++
+    if (checkouts === 1) return new Promise(resolve => { resolveCheckout = resolve })
+    return Response.json({ url: 'https://checkout.stripe.com/c/pay/cs_test_sample' })
+  } })
+  await ui.flush()
+  ui.api.open('atlas')
+  await ui.flush()
+  const buy = ui.byClass('market-purchase')
+  const consent = ui.byClass('market-purchase-consent').children[0]
+  assert.equal(buy.textContent, 'Test checkout · $29')
+  assert.equal(buy.disabled, true)
+  await buy.fire('click')
+  assert.equal(checkouts, 0)
+  assert.equal(ui.byClass('market-purchase-consent').children[2].href, '/api/templates/terms')
+  consent.checked = true
+  await consent.fire('change')
+  const firstClick = buy.fire('click')
+  await buy.fire('click')
+  assert.equal(checkouts, 1)
+  resolveCheckout(Response.json({ url: 'https://checkout.stripe.com.other.test/c/pay/cs_test_sample' }))
+  await firstClick
+  assert.equal(ui.view.assigned, undefined)
+  await buy.fire('click')
+  const payloads = ui.commerceCalls.filter(call => call.options.method === 'POST').map(call => JSON.parse(call.options.body))
+  assert.deepEqual(payloads, Array(2).fill({ requestKey: 'synthetic-checkout-key-1', termsVersion }))
+  assert.equal(ui.view.assigned, 'https://checkout.stripe.com/c/pay/cs_test_sample')
+  ui.api.destroy()
+})
+
+test('returning from checkout unlocks a download only after server-confirmed ownership', async () => {
+  let owned = false
+  const ui = fixture({
+    url: 'https://mycompass.world/?template=field&purchase=success',
+    commerce: path => path === '/api/templates' ? Response.json(configuredCatalog)
+      : Response.json({ owned, status: owned ? 'paid' : 'pending' }),
+  })
+  await ui.flush()
+  assert.equal(ui.byClass('market-download').hidden, true)
+  assert.equal(ui.byClass('market-purchase-note').textContent, 'Awaiting payment confirmation.')
+  owned = true
+  await ui.byClass('market-purchase').fire('click')
+  assert.equal(ui.byClass('market-purchase').hidden, true)
+  assert.equal(ui.byClass('market-download').hidden, false)
+  assert.equal(ui.byClass('market-download').href, '/api/templates/field/download')
+  ui.api.close()
+  assert.equal(ui.url.searchParams.has('purchase'), false)
+  ui.api.destroy()
+})
+
+test('pausing checkout leaves previously purchased source accessible', async () => {
+  const ui = fixture({ commerce: path => path === '/api/templates'
+    ? Response.json({ templates: TEMPLATE_CATALOG, purchasesEnabled: false, ownedDownloads: true })
+    : Response.json({ owned: true, status: 'paid' }) })
+  await ui.flush()
+  ui.api.open('mono')
+  await ui.flush()
+  assert.equal(ui.card('mono').all().find(node => node.className === 'market-card-buy').hidden, true)
+  assert.equal(ui.byClass('market-download').href, '/api/templates/mono/download')
+  assert.equal(ui.byClass('market-download').hidden, false)
+  ui.api.destroy()
 })

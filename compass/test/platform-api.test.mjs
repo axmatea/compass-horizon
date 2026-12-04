@@ -12,7 +12,7 @@ import {imageCrc32} from '../generation/image.mjs';
 import {createCompassServer} from '../server.mjs';
 
 const origin='http://localhost:8779',password='Platform secure password 84!';
-async function fixture(t,enabled=true,extra={},fetchImpl,accountRateNow,crmArtifacts=false) {
+async function fixture(t,enabled=true,extra={},fetchImpl,accountRateNow,crmArtifacts=false,templateStripe) {
   const root=await mkdtemp(join(tmpdir(),'compass-platform-api-')),assets=join(root,'public');await mkdir(assets);
   await Promise.all(['index','demo','create','studio','plan'].map(name=>writeFile(join(assets,name+'.html'),'<!doctype html><h1>'+name+'</h1>')));
   if (crmArtifacts) {
@@ -22,7 +22,7 @@ async function fixture(t,enabled=true,extra={},fetchImpl,accountRateNow,crmArtif
   }
   const env={NODE_ENV:'test',STATIC_ROOT:assets,BUILDER_STEP_MS:'0',COMPASS_DEMO_MODE:'examples',...(enabled?{COMPASS_ACCOUNT_MODE:'staging',COMPASS_ACCOUNT_ORIGIN:origin,COMPASS_ACCOUNT_DATABASE:join(root,'isolated.sqlite'),BETTER_AUTH_SECRET:randomBytes(32).toString('base64url')}:{}),...extra};
   let app,network;
-  async function start(){app=createCompassServer({env,...(fetchImpl?{fetchImpl}:{}),...(accountRateNow?{accountRateNow}:{})});app.server.listen(0,'127.0.0.1');await once(app.server,'listening');network='http://127.0.0.1:'+app.server.address().port}
+  async function start(){app=createCompassServer({env,templateStripe,...(fetchImpl?{fetchImpl}:{}),...(accountRateNow?{accountRateNow}:{})});app.server.listen(0,'127.0.0.1');await once(app.server,'listening');network='http://127.0.0.1:'+app.server.address().port}
   await start();t.after(async()=>{await app.close();await rm(root,{recursive:true,force:true})});
   function request(path,{method='GET',body,cookie,headers={}}={}) {
     return new Promise((resolve,reject)=>{
@@ -39,6 +39,62 @@ async function fixture(t,enabled=true,extra={},fetchImpl,accountRateNow,crmArtif
 }
 const json=async response=>{assert.equal(response.status,200,await response.clone().text());return response.json()};
 const action=(user,method,body,key)=>({method,cookie:user.cookie,body,headers:key?{'idempotency-key':key}:{}});
+
+test('template checkout requires a signed-in buyer and serves both mobile editions only after confirmed payment', async t => {
+  const license = 'Synthetic fixture license for one test project.\nRequests use a reserved test address.';
+  const merchant = 'acct_compassFixture';
+  const secret = 'whsec_compassFixtureOnly';
+  let session;
+  const stripe = {
+    accounts: {retrieve: async () => ({object:'account',id:merchant})},
+    webhooks: Stripe.webhooks,
+    checkout: {sessions:{create: async input => {
+      const price = input.line_items[0].price_data;
+      assert.equal(price.unit_amount,5900);
+      assert.equal(price.currency,'usd');
+      return session = {id:'cs_test_compassFixture',object:'checkout.session',livemode:false,mode:'payment',
+        status:'open',payment_status:'unpaid',expires_at:input.expires_at,metadata:input.metadata,client_reference_id:input.client_reference_id,
+        currency:price.currency,amount_total:price.unit_amount,amount_subtotal:price.unit_amount,success_url:input.success_url,cancel_url:input.cancel_url,
+        url:'https://checkout.stripe.com/c/pay/cs_test_compassFixture'};
+    }}},
+  };
+  const {request,account,restart}=await fixture(t,true,{
+    COMPASS_TEMPLATE_CHECKOUT_MODE:'test',COMPASS_TEMPLATE_WEBSITE_PRICE_CENTS:'2900',COMPASS_TEMPLATE_MOBILE_PRICE_CENTS:'5900',
+    COMPASS_TEMPLATE_TERMS_TEXT:license,COMPASS_TEMPLATE_STRIPE_ACCOUNT_ID:merchant,COMPASS_TEMPLATE_STRIPE_SECRET_KEY:'rk_test_compassFixtureOnly',
+    COMPASS_TEMPLATE_STRIPE_WEBHOOK_SECRET:secret,
+  },undefined,undefined,false,stripe);
+  const catalog=await json(await request('/api/templates'));
+  assert.equal(catalog.purchasesEnabled,true);
+  assert.equal(catalog.purchaseMode,'test');
+  assert.deepEqual(catalog.templates.find(template=>template.id==='atlas').price,{amountMinor:2900,currency:'usd'});
+  assert.equal(await (await request(catalog.termsUrl)).text(),license);
+  const path='/api/templates/pulse',buyer=await account('templatebuyer'),other=await account('templateother');
+  const order={requestKey:'unique-fixture-checkout',termsVersion:catalog.termsVersion};
+  assert.equal((await request(path+'/checkout',{method:'POST',body:order})).status,401);
+  assert.equal((await request(path+'/checkout',{...action(buyer,'POST',order),headers:{origin:'https://unrelated.invalid'}})).status,403);
+  assert.equal((await request(path+'/checkout',action(buyer,'POST',{...order,price:1}))).status,400);
+  assert.equal((await json(await request(path+'/checkout',action(buyer,'POST',order)))).url,'https://checkout.stripe.com/c/pay/cs_test_compassFixture');
+  assert.equal((await request(path+'/download',{cookie:buyer.cookie})).status,404);
+  const event={object:'event',livemode:false,type:'checkout.session.completed',data:{object:{...session,status:'complete',payment_status:'paid',payment_intent:'pi_compassFixture'}}};
+  const payload=JSON.stringify(event);
+  const signature=Stripe.webhooks.generateTestHeaderString({payload,secret});
+  const webhook=()=>request('/api/templates/webhook',{method:'POST',body:payload,headers:{'stripe-signature':signature}});
+  assert.equal((await request('/api/templates/webhook',{method:'POST',body:payload,headers:{'stripe-signature':'bad'}})).status,400);
+  assert.equal((await webhook()).status,200);
+  assert.equal((await webhook()).status,200);
+  await restart();
+  assert.deepEqual(await json(await request(path+'/purchase',{cookie:buyer.cookie})),{owned:true,status:'paid'});
+  assert.deepEqual(await json(await request(path+'/purchase',{cookie:other.cookie})),{owned:false,status:'available'});
+  assert.equal((await request(path+'/download',{cookie:other.cookie})).status,404);
+  const download=await request(path+'/download',{cookie:buyer.cookie});
+  assert.equal(download.status,200,await download.clone().text());
+  assert.equal(download.headers.get('content-disposition'),'attachment; filename="compass-pulse.zip"');
+  assert.equal(download.headers.get('cache-control'),'private, no-store');
+  const zip=Buffer.from(await download.arrayBuffer());
+  assert.equal(zip.readUInt32LE(0),0x04034b50);
+  for (const entry of ['mobile-web/index.html','ios-android/App.jsx','ios-android/LICENSE.txt',license]) assert.ok(zip.includes(entry),entry);
+  assert.ok(!zip.includes('PREVIEW ONLY'));
+});
 
 test('authorized GitHub manifest import is reviewed, conflict-checked, owner-isolated, and durable', async t => {
   const repo = 'synthetic-owner/compass-demo', branch = 'compass/qa';

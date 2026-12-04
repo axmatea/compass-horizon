@@ -4,8 +4,9 @@ import { withUsageTracking } from '../usage.mjs';
 import {createPlatformApi,readBody as body,readRawBody,integrationCallback,publicationPolicy} from '../platform/http.mjs';
 import {inspectStorage} from './storage.mjs';
 import {createAccountRateLimiter} from './rate-limit.mjs';
+import {handleTemplatePurchase,purchaseRoute,templateWebhook} from '../marketplace/http.mjs';
 
-export function createAccountApi({ auth, env, fetchImpl,rateLimitNow=Date.now,crmPreview }) {
+export function createAccountApi({ auth, env, fetchImpl,rateLimitNow=Date.now,crmPreview,purchases }) {
   const limiter=createAccountRateLimiter({now:rateLimitNow});
   let site;
   const owners = new Map();
@@ -15,10 +16,12 @@ export function createAccountApi({ auth, env, fetchImpl,rateLimitNow=Date.now,cr
     const url = new URL(req.url, 'http://localhost');
     const publication=url.pathname.match(/^\/published\/([A-Za-z0-9_-]{1,80})$/);
     const webhook=url.pathname==='/api/billing/webhook';
-    if (!url.pathname.startsWith('/api/account/')&&!publication&&!webhook) return false;
+    const templateTarget=purchases&&url.pathname.match(purchaseRoute);
+    const purchaseWebhook=purchases&&url.pathname===templateWebhook;
+    if (!url.pathname.startsWith('/api/account/')&&!publication&&!webhook&&!templateTarget&&!purchaseWebhook) return false;
     const json = (status, value) => {
       res.writeHead(status, {'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});
-      res.end(JSON.stringify(value));
+      res.end(req.method==='HEAD'?undefined:JSON.stringify(value));
     };
     try {
       await auth.ready;
@@ -27,12 +30,16 @@ export function createAccountApi({ auth, env, fetchImpl,rateLimitNow=Date.now,cr
         const storage=config.configured?await inspectStorage(env):{mode:'unavailable',dependencies:['accounts_unavailable']};
         json(200, {...config,persistence:storage.mode,storage}); return true;
       }
-      if (!config.configured) { json(publication?404:503, {error:publication?'not_found':'accounts_unavailable'}); return true; }
+      if (!config.configured) {
+        const publicMiss=publication||templateTarget&&templateTarget[2]!=='checkout';
+        json(publicMiss?404:503, {error:publicMiss?'not_found':'accounts_unavailable'}); return true;
+      }
       const origin = config.origin;
-      if(webhook) {
+      if(webhook||purchaseWebhook) {
         if(req.headers.host!==new URL(origin).host){json(403,{error:'invalid_origin'});return true}
         if(req.method!=='POST'){json(405,{error:'method_not_allowed'});return true}
-        json(200,await services().billing.webhook(await readRawBody(req),req.headers['stripe-signature']));return true;
+        const service=purchaseWebhook?purchases:services().billing;
+        json(200,await service.webhook(await readRawBody(req),req.headers['stripe-signature']));return true;
       }
       if(publication) {
         if(!['GET','HEAD'].includes(req.method)){json(405,{error:'method_not_allowed'});return true}
@@ -62,6 +69,7 @@ export function createAccountApi({ auth, env, fetchImpl,rateLimitNow=Date.now,cr
       }
       const gate=limiter.check(identity.userId,{method:req.method,path:url.pathname});
       if(!gate.allowed){res.setHeader('Retry-After',String(gate.retryAfterSeconds));json(429,{error:'account_rate_limited'});return true;}
+      if(templateTarget){await handleTemplatePurchase(req,res,{target:templateTarget,owner:identity.userId,json,purchases});return true;}
       store ||= createAccountStore(auth.database);
       const owner = identity.userId;
       const features=services();
