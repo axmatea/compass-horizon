@@ -43,9 +43,11 @@ export function createAccountViews({root,api,onMessage,onExpired,onUser,onPrefer
     catch(error){if(mine===generation){if(isAccountChanged(error)||error?.status===401)onExpired(error);else onMessage(accountErrorText(error,'manage'),true)}}
     finally{if(mine===generation){running=false;root.querySelectorAll('input,button,select').forEach(item=>{item.disabled=false})}}
   }
-  async function render(view,{config,user,resetToken,linkError,hasDraft=false}={}) {
+  async function render(view,{config,user,resetToken,linkError,hasDraft=false,purchaseTemplate}={}) {
     const mine=++generation;running=false;root.replaceChildren()
-    const back=link('Back to sign in','/create?signin=1')
+    const purchaseQuery=purchaseTemplate ? '&templatePurchase='+purchaseTemplate : ''
+    const signInPath='/create?signin=1'+purchaseQuery
+    const back=link('Back to sign in',signInPath)
     const emailEnabled=config?.providers?.includes('email') === true && config?.emailMode !== 'disabled'
     if(view==='recover') {
       if(!emailEnabled || !config?.features.passwordRecovery){root.append(node('p','Email recovery is unavailable. Use your connected sign-in method.'),back);return}
@@ -55,7 +57,7 @@ export function createAccountViews({root,api,onMessage,onExpired,onUser,onPrefer
     }
     if(view==='reset') {
       if(!emailEnabled || !config?.features.passwordRecovery){root.append(node('p','Email recovery is unavailable. Use your connected sign-in method.'),back);return}
-      if(!resetToken || linkError){root.append(node('p','This reset link is missing, invalid or expired.'),link('Request a new link','/create?view=recover'),back);return}
+      if(!resetToken || linkError){root.append(node('p','This reset link is missing, invalid or expired.'),link('Request a new link','/create?view=recover'+purchaseQuery),back);return}
       let token=resetToken
       const section=form('Choose a new password','Reset password',()=>run(async()=>{
         if(password.value!==confirmation.value)throw new AccountRequestError('PASSWORD_MISMATCH',400)
@@ -66,10 +68,14 @@ export function createAccountViews({root,api,onMessage,onExpired,onUser,onPrefer
       section.finish();return
     }
     if(view==='verify') {
-      if(!linkError && user?.emailVerified){root.append(node('p','Signed in as '+user.email,'account-address'),node('p',"This account's email is verified."),link(hasDraft?'Continue your idea':'Open workspace',hasDraft?'/create':'/workspace'));return}
+      if(!linkError && user?.emailVerified){
+        const continuation=purchaseTemplate ? link('Back to template','/?template='+purchaseTemplate)
+          : link(hasDraft?'Continue your idea':'Open workspace',hasDraft?'/create':'/workspace')
+        root.append(node('p','Signed in as '+user.email,'account-address'),node('p',"This account's email is verified."),continuation);return
+      }
       root.append(node('p',linkError?'Verification didn’t finish. Try again or request another link.':'Open the link in your email, then sign in.'))
       if(user?.email)root.append(node('p','Signed in as '+user.email,'account-address'))
-      root.append(link(user?'Use another account':'Sign in',user?ACCOUNT_REAUTH_PATH:'/create?view=account'))
+      root.append(link(user?'Use another account':'Sign in',user?ACCOUNT_REAUTH_PATH:purchaseTemplate?signInPath:'/create?view=account'))
       if(!emailEnabled || !config?.features.emailVerification){root.append(node('p','Email verification is unavailable.'));return}
       const section=form('Request verification','Request link',()=>run(()=>api.resendVerification(email.value.trim()),'Verification link requested. Check your inbox.'))
       const email=field(section.item,'Verification email',{type:'email',autocomplete:'email',value:user?.email || '',maxLength:254})

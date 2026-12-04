@@ -73,6 +73,50 @@
 .market-start-status:empty { display: none; }
 .market-use-template { width: 100%; margin: auto 0 12px; }
 .market-use-template:not([hidden]) + .market-purchase { margin-top: 0; }
+.market-card-actions {
+  display:grid;
+  justify-items:end;
+  gap:6px;
+}
+.market-card-buy {
+  min-height:44px;
+  padding:5px 12px;
+  border:1px solid var(--line-2);
+  background:#fff;
+  color:var(--ink);
+  font-weight:550;
+  white-space:nowrap;
+}
+.market-card-buy:hover { border-color:var(--ink); }
+.market-price {
+  margin:0 0 12px;
+  font-size:18px;
+  font-weight:600;
+}
+.market-purchase-consent {
+  display:grid;
+  grid-template-columns:auto 1fr;
+  align-items:center;
+  gap:4px 9px;
+  margin:0 0 15px;
+}
+.market-purchase-consent input { width:18px; height:18px; margin:0; accent-color:var(--ink); }
+.market-purchase-consent label { cursor:pointer; }
+.market-purchase-consent a { grid-column:2; width:fit-content; color:var(--muted); text-decoration:underline; text-underline-offset:3px; }
+.market-purchase:not(:disabled), .market-download, .market-detail[data-commerce-ready=true] .market-purchase:disabled {
+  border-color:var(--ink);
+  background:var(--ink);
+  color:#fff;
+}
+.market-detail[data-commerce-ready=true] .market-purchase:disabled { opacity:.56; }
+.market-purchase:not(:disabled):hover, .market-download:hover { background:#363a42; }
+.market-download { display:grid; place-items:center; min-height:50px; border:1px solid; border-radius:8px; font-weight:550; }
+.market-purchase-note:empty { display:none; }
+.market-use-template { margin:12px 0 0; border-color:var(--line-2); background:#fff; color:var(--ink); }
+.market-use-template:hover { background:var(--soft); }
+@media(max-width:720px) {
+  .market-detail[data-commerce-ready=true] .market-detail-info { grid-row:1; }
+}
 @media(max-width:365px) {
   .market-start-target select, .market-start-button { padding-inline: 8px; }
 }

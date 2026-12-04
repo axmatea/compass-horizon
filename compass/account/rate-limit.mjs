@@ -14,7 +14,7 @@ export function createAccountRateLimiter({now=Date.now,maxOwners=1000}={}) {
     const rules=['GET','HEAD'].includes(method)?['read']:['mutation'];
     if(method==='POST'&&/^\/api\/account\/integrations\/[a-z-]+\/connect$/.test(path))rules.push('connect');
     if(method==='POST'&&/^\/api\/account\/apps\/[A-Za-z0-9_-]{1,80}\/github-import\/(review|apply)$/.test(path))rules.push('githubImport');
-    if(method==='POST'&&/^\/api\/account\/billing\/(checkout|portal|cancel)$/.test(path))rules.push('billing');
+    if(method==='POST'&&/^\/api\/(?:account\/billing\/(?:checkout|portal|cancel)|templates\/[a-z][a-z0-9-]{0,39}\/checkout)$/.test(path))rules.push('billing');
     return rules;
   };
   function check(owner,{method='GET',path=''}={}) {

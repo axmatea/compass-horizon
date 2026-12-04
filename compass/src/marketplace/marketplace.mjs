@@ -3,7 +3,18 @@ import { readDraft, validPrompt, writeDraft } from '../create/draft.mjs'
 import { MOBILE_PLATFORMS } from '../../generation/templates/lib/schema.mjs'
 
 const FORMAT_LABELS = { website: 'Website', 'mobile-web': 'Mobile web', 'ios-android': 'iOS & Android' }
+const TERMS_PATH = '/api/templates/terms'
+const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2, minimumFractionDigits: 0 })
 let instanceSequence = 0
+
+function hostedCheckout(value) {
+  if (typeof value !== 'string' || value.length > 8192) return null
+  try {
+    const url = new URL(value)
+    if (url.origin === 'https://checkout.stripe.com' && !url.username && !url.password) return url.href
+  } catch { /* The API must return a valid Stripe Checkout URL. */ }
+  return null
+}
 
 // Preview HTML is served by the public, engineer-authored template route. No
 // project source, account storage or generated-code runner enters this module.
@@ -39,6 +50,17 @@ export function mountMarketplace({
   let previousOverflow = ''
   let detail = null
   let activeFormat = null
+  let catalog = null
+  let catalogLoaded = false
+  let purchaseState = 'unavailable'
+  let purchaseMessage = ''
+  let purchaseEpoch = 0
+  let purchasePoll = null
+  let purchaseChecks = 0
+  let consentVersion = ''
+  let checkoutInFlight = false
+  const offers = new Map()
+  const requestKeys = new Map()
 
   function element(tag, className, text) {
     const node = doc.createElement(tag)
@@ -86,6 +108,192 @@ export function mountMarketplace({
     node.type = 'button'
     if (action) node.addEventListener('click', action)
     return node
+  }
+
+  async function commerceRequest(path, body) {
+    const controller = new AbortController()
+    const timer = view.setTimeout(() => controller.abort(), 15000)
+    try {
+      const response = await request(path, {
+        method: body ? 'POST' : 'GET', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+        headers: { Accept: 'application/json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        signal: controller.signal, ...(body ? { body: JSON.stringify(body) } : {}),
+      })
+      return { status: response.status, ok: response.ok, data: await response.json() }
+    } finally { view.clearTimeout(timer) }
+  }
+
+  async function loadCatalog({ preserveMessage = false } = {}) {
+    let configuration = null
+    try {
+      const response = await commerceRequest('/api/templates')
+      if (response.ok) configuration = response.data
+    } catch { /* The public catalog remains usable if the commerce API is unavailable. */ }
+    if (destroyed) return
+    catalog = configuration
+    catalogLoaded = true
+    offers.clear()
+    if (catalog?.purchasesEnabled === true && catalog.termsUrl === TERMS_PATH &&
+      /^[0-9a-f]{64}$/.test(catalog.termsVersion) && ['live', 'test'].includes(catalog.purchaseMode) && Array.isArray(catalog.templates)) {
+      for (const item of catalog.templates) {
+        if (getTemplate(item?.id) && item.purchaseEnabled === true && item.price?.currency === 'usd' &&
+          Number.isSafeInteger(item.price.amountMinor) && item.price.amountMinor > 0) {
+          offers.set(item.id, usd.format(item.price.amountMinor / 100))
+        }
+      }
+    }
+    for (const [id, card] of cards) {
+      const price = offers.get(id)
+      card.buy.hidden = !price
+      card.buy.textContent = price ? `Buy · ${price}` : ''
+      if (price) card.buy.setAttribute('aria-label', `Buy ${getTemplate(id).name} for ${price}`)
+    }
+    if (current) await refreshPurchase({ preserveMessage })
+  }
+
+  function paintPurchase() {
+    if (!current || !detail) return
+    const price = offers.get(current.id)
+    const hasOffer = price !== undefined
+    const owned = purchaseState === 'owned'
+    const pending = purchaseState === 'pending'
+    const signedOut = purchaseState === 'signin'
+    const canBuy = purchaseState === 'available'
+    const canRefresh = purchaseState === 'error' || pending
+    dialog.dataset.commerceReady = String(hasOffer || owned || pending || signedOut)
+    detail.price.hidden = !hasOffer || owned
+    detail.price.textContent = hasOffer ? `${price} · One-time purchase` : ''
+    detail.termsControl.hidden = !canBuy
+    detail.consent.disabled = checkoutInFlight
+    detail.download.hidden = !owned
+    if (owned) detail.download.href = `/api/templates/${current.id}/download`
+    else detail.download.removeAttribute('href')
+    detail.purchase.hidden = owned
+    detail.purchase.disabled = checkoutInFlight || !(canBuy || signedOut || canRefresh) ||
+      (canBuy && (!detail.consent.checked || consentVersion !== catalog?.termsVersion))
+    detail.purchase.textContent = checkoutInFlight ? 'Opening checkout…'
+      : signedOut ? hasOffer ? 'Sign in to buy' : 'Sign in to view purchases'
+      : canRefresh ? 'Check purchase status'
+      : canBuy ? `${catalog.purchaseMode === 'test' ? 'Test checkout' : 'Buy'} · ${price}`
+      : 'Purchase'
+    detail.purchaseNote.textContent = purchaseMessage
+  }
+
+  async function refreshPurchase({ preserveMessage = false } = {}) {
+    if (!current) return
+    view.clearTimeout(purchasePoll)
+    purchasePoll = null
+    const { id } = current
+    const epoch = ++purchaseEpoch
+    const canSell = offers.has(id)
+    const returned = currentURL().searchParams.get('purchase')
+    if (!catalogLoaded) {
+      purchaseState = 'loading'
+      purchaseMessage = ''
+      paintPurchase()
+      return
+    }
+    if (!canSell && catalog?.ownedDownloads !== true) {
+      purchaseState = 'unavailable'
+      purchaseMessage = 'Purchases are currently unavailable.'
+      paintPurchase()
+      return
+    }
+    purchaseState = 'loading'
+    if (!preserveMessage) purchaseMessage = 'Checking purchase status…'
+    paintPurchase()
+    try {
+      const response = await commerceRequest(`/api/templates/${id}/purchase`)
+      if (destroyed || epoch !== purchaseEpoch || current?.id !== id) return
+      if (response.status === 401) {
+        purchaseState = 'signin'
+        purchaseMessage = canSell ? 'Your purchase is saved to your account.' : 'Previously purchased templates are available after sign-in.'
+      } else if (!response.ok || typeof response.data?.owned !== 'boolean') {
+        throw new Error('Purchase status unavailable')
+      } else if (response.data.owned) {
+        purchaseState = 'owned'
+        purchaseMessage = 'Purchase confirmed.'
+      } else if (returned === 'success' && ['pending', 'open'].includes(response.data.status)) {
+        purchaseState = 'pending'
+        purchaseMessage = 'Awaiting payment confirmation.'
+        if (purchaseChecks < 4) {
+          purchaseChecks++
+          purchasePoll = view.setTimeout(() => void refreshPurchase(), 2000)
+        }
+      } else if (response.data.status === 'disputed') {
+        purchaseState = 'unavailable'
+        purchaseMessage = 'This purchase is under payment review.'
+      } else {
+        purchaseState = canSell ? 'available' : 'unavailable'
+        if (!preserveMessage) purchaseMessage = !canSell ? 'Purchases are currently unavailable.'
+          : returned === 'success' ? 'Payment could not be confirmed.'
+          : returned === 'cancel' ? 'Checkout closed.'
+          : ['open', 'pending'].includes(response.data.status) ? 'You can resume checkout.'
+          : catalog.purchaseMode === 'test' ? 'Test mode. No real charge.' : ''
+      }
+    } catch {
+      if (destroyed || epoch !== purchaseEpoch || current?.id !== id) return
+      purchaseState = 'error'
+      purchaseMessage = 'Could not check the purchase. Try again.'
+    }
+    paintPurchase()
+  }
+
+  async function buyCurrent() {
+    if (!current || checkoutInFlight) return
+    const { id } = current
+    if (purchaseState === 'signin') {
+      view.location.assign(`/create?signin=1&templatePurchase=${id}`)
+      return
+    }
+    if (purchaseState === 'pending' || purchaseState === 'error') {
+      await refreshPurchase()
+      return
+    }
+    if (purchaseState !== 'available' || !detail.consent.checked || consentVersion !== catalog?.termsVersion || !offers.has(id)) return
+    checkoutInFlight = true
+    purchaseMessage = ''
+    paintPurchase()
+    const epoch = purchaseEpoch
+    try {
+      const requestKey = requestKeys.get(id) ?? view.crypto.randomUUID()
+      requestKeys.set(id, requestKey)
+      const response = await commerceRequest(`/api/templates/${id}/checkout`, { requestKey, termsVersion: catalog.termsVersion })
+      if (destroyed || epoch !== purchaseEpoch || current?.id !== id) return
+      if (response.ok && response.data?.owned === true) {
+        await refreshPurchase()
+        return
+      }
+      const url = response.ok && hostedCheckout(response.data?.url)
+      if (url) {
+        view.location.assign(url)
+        return
+      }
+      if (response.status === 401) {
+        purchaseState = 'signin'
+        purchaseMessage = 'Sign in to continue.'
+      } else if (response.data?.error === 'template_checkout_pending') {
+        purchaseMessage = 'Checkout is still processing. Check your email receipt before trying again.'
+      } else if (response.data?.error === 'template_checkout_retry_required') {
+        requestKeys.delete(id)
+        purchaseMessage = 'Checkout expired. Try again.'
+      } else if (response.status === 409) {
+        requestKeys.delete(id)
+        detail.consent.checked = false
+        consentVersion = ''
+        purchaseMessage = 'Review the current price and terms before trying again.'
+        await loadCatalog({ preserveMessage: true })
+      } else if (response.status === 429) {
+        purchaseMessage = 'Wait a moment and try again.'
+      } else {
+        purchaseMessage = 'Checkout is unavailable. Try again.'
+      }
+    } catch {
+      if (epoch === purchaseEpoch) purchaseMessage = 'Could not open checkout. Try again.'
+    } finally {
+      checkoutInFlight = false
+      paintPurchase()
+    }
   }
 
   function previewFor(template, stage, { interactive = false, onState = () => {} } = {}) {
@@ -231,12 +439,17 @@ export function mountMarketplace({
     const caption = element('div', 'market-card-caption')
     const title = element('div')
     title.append(element('h2', '', template.name), element('p', '', template.category))
-    caption.append(title, element('span', 'market-card-format', template.kind === 'mobile' ? 'Web · iOS · Android' : 'Website'))
+    const actions = element('div', 'market-card-actions')
+    const buy = button('market-card-buy', '', () => openTemplate(template.id, { push: true, trigger: buy, purchaseFocus: true }))
+    buy.hidden = true
+    buy.setAttribute('aria-haspopup', 'dialog')
+    actions.append(element('span', 'market-card-format', template.kind === 'mobile' ? 'Web · iOS · Android' : 'Website'), buy)
+    caption.append(title, actions)
     const preview = previewFor(template, stage)
     stage.append(open)
     article.append(stage, caption)
     grid.append(article)
-    cards.set(template.id, { article, stage, open, preview })
+    cards.set(template.id, { article, stage, open, preview, buy })
     if (intersection) intersection.observe(article)
     else preview.start()
   }
@@ -274,6 +487,7 @@ export function mountMarketplace({
     const url = currentURL()
     if (id) url.searchParams.set('template', id)
     else url.searchParams.delete('template')
+    url.searchParams.delete('purchase')
     const state = { ...(view.history.state || {}) }
     if (id) state.compassMarketplace = instance
     else delete state.compassMarketplace
@@ -312,18 +526,40 @@ export function mountMarketplace({
     const formats = element('p', 'market-detail-formats')
     const features = element('ul')
     includes.append(element('h3', '', 'Included'), formats, features)
-    const purchase = button('market-purchase', 'Purchase')
+    const price = element('p', 'market-price')
+    price.hidden = true
+    const purchase = button('market-purchase', 'Purchase', buyCurrent)
     purchase.disabled = true
-    const purchaseNote = element('p', 'market-purchase-note', 'Purchases open soon.')
+    const purchaseNote = element('p', 'market-purchase-note')
     purchaseNote.id = `${instance}-purchase-note`
+    purchaseNote.setAttribute('role', 'status')
     purchase.setAttribute('aria-describedby', purchaseNote.id)
+    const termsControl = element('div', 'market-purchase-consent')
+    termsControl.hidden = true
+    const consent = element('input')
+    consent.type = 'checkbox'
+    consent.id = `${instance}-terms-consent`
+    const termsLabel = element('label', '', 'I agree to the purchase terms.')
+    termsLabel.htmlFor = consent.id
+    const termsLink = element('a', '', 'Read terms ↗')
+    termsLink.href = TERMS_PATH
+    termsLink.target = '_blank'
+    termsLink.rel = 'noopener noreferrer'
+    termsControl.append(consent, termsLabel, termsLink)
+    listen(consent, 'change', () => {
+      consentVersion = consent.checked && offers.has(current?.id) ? catalog.termsVersion : ''
+      paintPurchase()
+    })
+    const download = element('a', 'market-download', 'Download source ZIP')
+    download.hidden = true
     const useTemplate = element('a', 'market-use-template', 'Open in Builder ↗')
     useTemplate.hidden = true
-    info.append(title, productCategory, description, includes, useTemplate, purchase, purchaseNote)
+    info.append(title, productCategory, description, includes, price, termsControl, purchase, download, purchaseNote, useTemplate)
     body.append(visual, info)
     dialog.append(top, body)
     doc.body.append(dialog)
-    detail = { category, close, title, productCategory, description, formats, features, tabs, stage, previewLabel, previewLink, useTemplate }
+    detail = { category, close, title, productCategory, description, formats, features, tabs, stage, previewLabel, previewLink,
+      useTemplate, price, termsControl, consent, purchase, purchaseNote, download }
     listen(dialog, 'cancel', event => {
       event.preventDefault()
       closeTemplate()
@@ -388,7 +624,7 @@ export function mountMarketplace({
     }
     if (focus) [...detail.tabs.children].find(control => control.dataset.format === format)?.focus()
   }
-  function openTemplate(id, { push = false, trigger } = {}) {
+  function openTemplate(id, { push = false, trigger, purchaseFocus = false } = {}) {
     if (destroyed) return false
     const template = getTemplate(id)
     if (!template) {
@@ -409,6 +645,9 @@ export function mountMarketplace({
     }
     linkError.hidden = true
     current = template
+    purchaseChecks = 0
+    detail.consent.checked = false
+    consentVersion = ''
     detail.category.textContent = template.kind === 'mobile' ? 'Mobile app' : 'Website'
     detail.title.textContent = template.name
     detail.productCategory.textContent = template.category
@@ -427,6 +666,12 @@ export function mountMarketplace({
     if (!dialog.open) dialog.showModal()
     doc.body.style.overflow = 'hidden'
     selectFormat(template.formats[0])
+    void refreshPurchase().then(() => {
+      if (purchaseFocus && current?.id === id && dialog.open) {
+        if (!detail.consent.disabled && !detail.termsControl.hidden) detail.consent.focus()
+        else if (!detail.purchase.disabled && !detail.purchase.hidden) detail.purchase.focus()
+      }
+    })
     detail.close.focus()
     dialog.scrollTop = 0
     return true
@@ -434,6 +679,9 @@ export function mountMarketplace({
   function hideDialog() {
     if (!current) return
     current = null
+    purchaseEpoch++
+    view.clearTimeout(purchasePoll)
+    purchasePoll = null
     activeFormat = null
     detailPreview?.dispose()
     detailPreview = null
@@ -459,11 +707,13 @@ export function mountMarketplace({
     }
   }
   listen(view, 'popstate', syncURL)
+  listen(view, 'pageshow', event => { if (event.persisted && current) void refreshPurchase() })
   for (const link of doc.querySelectorAll('[data-open-film]')) listen(link, 'click', () => {
     const film = doc.getElementById('film')
     if (film) film.open = true
   })
   syncURL()
+  void loadCatalog()
 
   return {
     open: id => openTemplate(id, { push: true }),

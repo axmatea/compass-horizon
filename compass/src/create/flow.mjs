@@ -1,5 +1,12 @@
+import {getTemplate} from '../../marketplace/catalog.mjs'
+
 const PROVIDERS = ['email','google','github','apple']
 export const ACCOUNT_REAUTH_PATH = '/create?signin=1&reauth=1'
+
+export function templatePurchaseId(search) {
+  const ids = new URLSearchParams(search).getAll('templatePurchase')
+  return ids.length === 1 ? getTemplate(ids[0])?.id || null : null
+}
 
 // Returning-account routes carry only mode flags. A pending idea always keeps
 // the normal creation path; it is never replaced by a fabricated prompt.
@@ -13,6 +20,9 @@ export function resolveCreateEntry({search = '',hasDraft = false,config = {},sig
   if (config.enabled && config.configured && query.get('signin') === '1' && query.get('reauth') === '1') return {mode:'account',step:'auth'}
   if (view === 'account') return {mode:'account',step:config.enabled && config.configured && signedIn ? 'manage' : 'auth'}
   if (view === 'preferences' && config.enabled && config.configured) return {mode:'profile',step:signedIn ? 'onboarding' : 'auth'}
+  if (query.get('signin') === '1' && templatePurchaseId(search)) {
+    return {mode:'signin',step:config.enabled && config.configured && signedIn ? 'template' : 'auth'}
+  }
   if (!hasDraft && config.enabled && config.configured) {
     if (query.get('edit') === '1') return {mode:'profile',step:signedIn ? 'onboarding' : 'auth'}
     if (query.get('signin') === '1') return {mode:'signin',step:signedIn ? 'workspace' : 'auth'}
@@ -54,13 +64,14 @@ export class AccountRequestError extends Error {
   constructor(code, status = 0) { super('Account request failed'); this.name = 'AccountRequestError'; this.code = code; this.status = status }
 }
 
-export function createAccountApi({fetch:request = globalThis.fetch,origin = globalThis.location?.origin,timeoutMs = 20000} = {}) {
+export function createAccountApi({fetch:request = globalThis.fetch,origin = globalThis.location?.origin,timeoutMs = 20000,purchaseTemplateId} = {}) {
   const base = new URL(origin)
   if (!['http:','https:'].includes(base.protocol)) throw new TypeError('Invalid application origin')
   const callbackURL = base.origin + '/create'
+  const purchaseQuery = getTemplate(purchaseTemplateId) ? '&templatePurchase=' + purchaseTemplateId : ''
   let boundUserId = null
   let returnMode = 'project'
-  const callback = () => callbackURL + (returnMode === 'profile' ? '?view=preferences' : returnMode === 'account' ? '?view=account' : returnMode === 'signin' ? '?signin=1' : '')
+  const callback = () => callbackURL + (returnMode === 'profile' ? '?view=preferences' : returnMode === 'account' ? '?view=account' : returnMode === 'signin' ? '?signin=1' + purchaseQuery : '')
   const errorCallback = callback => {
     const url = new URL(callback)
     url.searchParams.set('oauth','failed')
@@ -104,7 +115,7 @@ export function createAccountApi({fetch:request = globalThis.fetch,origin = glob
     session:() => send('/api/auth/get-session'),
     profile:() => privateRequest('/api/account/profile'),
     saveProfile:preferences => privateRequest('/api/account/profile','PUT',{preferences}),
-    signUp:({name,email,password}) => send('/api/auth/sign-up/email','POST',{name,email,password,callbackURL:base.origin+'/create?view=verify'}),
+    signUp:({name,email,password}) => send('/api/auth/sign-up/email','POST',{name,email,password,callbackURL:base.origin+'/create?view=verify'+purchaseQuery}),
     signIn:({email,password}) => send('/api/auth/sign-in/email','POST',{email,password,callbackURL:callback()}),
     social:provider => send('/api/auth/sign-in/social','POST',{provider,callbackURL:callback(),errorCallbackURL:errorCallback(returnMode==='account' ? base.origin+ACCOUNT_REAUTH_PATH : callback())}),
     signOut:() => boundUserId ? privateRequest('/api/auth/sign-out','POST',{}) : send('/api/auth/sign-out','POST',{}),
@@ -116,9 +127,9 @@ export function createAccountApi({fetch:request = globalThis.fetch,origin = glob
     linkSocial:provider => privateRequest('/api/auth/link-social','POST',{provider,callbackURL:base.origin+'/create?view=account',errorCallbackURL:errorCallback(base.origin+'/create?view=account')}),
     unlinkAccount:accountId => privateRequest('/api/auth/unlink-account','POST',{accountId}),
     changeEmail:newEmail => privateRequest('/api/auth/change-email','POST',{newEmail,callbackURL:base.origin+'/create?view=verify'}),
-    requestPasswordReset:email => send('/api/auth/request-password-reset','POST',{email,redirectTo:base.origin+'/create?view=reset'}),
+    requestPasswordReset:email => send('/api/auth/request-password-reset','POST',{email,redirectTo:base.origin+'/create?view=reset'+purchaseQuery}),
     resetPassword:({token,newPassword}) => send('/api/auth/reset-password','POST',{token,newPassword}),
-    resendVerification:email => send('/api/auth/send-verification-email','POST',{email,callbackURL:base.origin+'/create?view=verify'},boundUserId),
+    resendVerification:email => send('/api/auth/send-verification-email','POST',{email,callbackURL:base.origin+'/create?view=verify'+purchaseQuery},boundUserId),
   }
 }
 

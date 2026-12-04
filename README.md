@@ -7,8 +7,8 @@ Current production account, storage and provider activation status:
 
 COMPASS opens with a curated template marketplace for websites and mobile apps.
 Browse six original templates and try their live previews. Mobile families include
-responsive web and editable iOS/Android source editions. Purchases remain off;
-prices and commercial terms are not approved. See
+responsive web and editable iOS/Android source editions. One-time template
+checkout uses Stripe and protected downloads when the merchant is configured. See
 [template marketplace](docs/TEMPLATE_MARKETPLACE.md) for delivery and verification boundaries.
 
 The existing Builder starts from an app reference or an original idea, then builds
@@ -52,7 +52,8 @@ verification and password recovery tested. Explicit account saves use a private
 persistent volume with verified encrypted S3 backup and restore. These cloud
 saves are separate from the public builder's device-local saves; existing local
 projects are never silently imported. The isolated staging preview remains
-temporary unless durable storage is separately configured. Payments remain off.
+temporary unless durable storage is separately configured. Credit billing and
+template purchases are configured independently.
 See [production services](docs/PRODUCTION_SERVICES.md) for activation status and
 [delivery boundaries](docs/DELIVERY_STATUS.md) for supported features.
 
@@ -130,8 +131,8 @@ See [release notes and media provenance](docs/RELEASE.md) and
 The [media audit](docs/COMPASS_2_MEDIA.md) distinguishes the approved founder promo
 from the two walkthroughs. The [account foundation](docs/ACCOUNT_FOUNDATION.md) documents the Better Auth
 identity implementation, configured sign-in methods, owner-scoped projects and
-measured usage. Production accounts and encrypted cloud recovery are enabled;
-payments remain off. The earlier Clerk proposal in ACCESS_PREVIEW.md is superseded.
+measured usage. Production accounts and encrypted cloud recovery are enabled.
+The earlier Clerk proposal in ACCESS_PREVIEW.md is superseded.
 
 GitHub stores the source and lockfile needed to rebuild on another computer.
 Verify a fresh clone, npm run product:install, npm test and npm run build before

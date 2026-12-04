@@ -1,10 +1,12 @@
 import {applicationDraft,applicationEntryPreferences} from '../applications/intent.mjs'
 import {readDraft,writeDraft,validPrompt,normalizePreferences} from './draft.mjs'
-import {createAccountApi,allowedEmail,safeSocialRedirect,accountErrorText,isAccountChanged,resolveCreateEntry,AccountRequestError} from './flow.mjs'
+import {createAccountApi,allowedEmail,safeSocialRedirect,accountErrorText,isAccountChanged,resolveCreateEntry,AccountRequestError,templatePurchaseId} from './flow.mjs'
 import {createAccountViews,accountEntry} from './manage.mjs'
 
 const $ = id => document.getElementById(id)
-const api = createAccountApi()
+const entryURL = new URL(location.href)
+const purchaseTemplate = templatePurchaseId(entryURL.search)
+const api = createAccountApi({purchaseTemplateId:purchaseTemplate})
 const initialDraft = readDraft()
 const appEntry=new URL(location.href).searchParams.get('app')==='1' || applicationDraft({...initialDraft,ready:true})
 if(appEntry)$('continue-guest').textContent='Try website demo instead'
@@ -14,7 +16,6 @@ const accountForm = $('account-form')
 const onboardingForm = $('onboarding-form')
 const promptInput = $('create-prompt')
 if(appEntry){$('prompt-note').textContent='Data apps.';promptInput.placeholder='A CRM for my studio…'}
-const entryURL = new URL(location.href)
 let reauthenticating = entryURL.searchParams.get('signin') === '1' && entryURL.searchParams.get('reauth') === '1'
 const entry = accountEntry(entryURL.href)
 if (['token','error','oauth','error_description'].some(name => entryURL.searchParams.has(name))) history.replaceState(null,'',entry.cleanURL)
@@ -89,17 +90,19 @@ function show(step,{focus = true} = {}) {
   $('account-tools').hidden = step !== 'manage'
   if(step !== 'manage')views.cancel()
   const returning = state.flowMode !== 'project' && !state.draft
+  const buying = state.flowMode === 'signin' && purchaseTemplate
   const editing = state.flowMode === 'profile'
   const titles = {prompt:'What would you like to make?',auth:reauthenticating ? 'Sign in again.' : returning ? state.signup ? 'Create your account.' : 'Welcome back.' : 'Keep your idea.',onboarding:editing ? 'Your direction.' : 'Make it yours.',manage:{account:'Your account.',recover:'Recover your account.',reset:'A new password.',verify:'Verify your email.'}[state.flowMode] || 'Your account.'}
   const descriptions = {prompt:appEntry ? 'Describe a data app and the records it will manage.' : 'Describe your website.',auth:reauthenticating ? 'Sign in to view your security settings.' : state.signup ? 'Create an account to save your work.' : returning ? 'Sign in to your workspace.' : 'Sign in to save your work.',onboarding:appEntry && state.guest ? 'Website preview. Data apps need an account.' : 'Two choices. Both optional.',manage:'Account settings.'}
-  $('create-title').textContent = titles[step]
-  $('create-lede').textContent = descriptions[step]
-  $('step-label').textContent = editing ? 'Preferences' : returning ? 'Your workspace' : step === 'onboarding' ? 'A direction for your project' : 'A new project'
+  $('create-title').textContent = buying && step === 'auth' ? state.signup ? 'Create your account.' : 'Sign in to buy.' : titles[step]
+  $('create-lede').textContent = buying && step === 'auth' ? 'Your download stays with this account.' : descriptions[step]
+  $('step-label').textContent = buying ? 'Marketplace' : editing ? 'Preferences' : returning ? 'Your workspace' : step === 'onboarding' ? 'A direction for your project' : 'A new project'
   $('auth-prompt').textContent = state.draft?.prompt || ''
   $('onboarding-prompt').textContent = state.draft?.prompt || ''
-  $('auth-summary').hidden = !state.draft
+  $('auth-summary').hidden = !state.draft || Boolean(buying)
   $('onboarding-summary').hidden = !state.draft || editing
-  $('create-draft-note').hidden = returning
+  $('create-draft-note').hidden = returning || Boolean(buying)
+  $('continue-guest').hidden = Boolean(buying)
   $('start-building').textContent = editing ? 'Save choices →' : appEntry && state.guest ? 'Build website preview →' : 'Start building →'
   $('skip-onboarding').textContent = editing ? 'Back' : 'Skip'
   $('capability-note').hidden = editing || appEntry && state.guest
@@ -108,13 +111,14 @@ function show(step,{focus = true} = {}) {
     $('save-scope').textContent = state.guest || !state.user ? 'Your choices stay in this tab.'
       : state.config?.persistence === 'durable' ? 'Save choices to your account.' : 'Preview account · data may reset.'
   }
-  if(step==='manage')void views.render(state.flowMode,{config:state.config,user:state.user,resetToken:entry.resetToken,linkError:entry.linkError,hasDraft:Boolean(state.draft)})
+  if(step==='manage')void views.render(state.flowMode,{config:state.config,user:state.user,resetToken:entry.resetToken,linkError:entry.linkError,hasDraft:Boolean(state.draft),purchaseTemplate})
   if (focus) $('create-title').focus()
 }
 function next() {
   const entry = resolveCreateEntry({search:location.search,hasDraft:Boolean(state.draft),config:state.config || {},signedIn:Boolean(state.user && !state.guest)})
   state.flowMode = entry.mode
   api.setReturnMode(entry.mode)
+  if (entry.step === 'template') { location.assign('/?template='+purchaseTemplate); return }
   if (entry.step === 'workspace') { location.assign('/workspace'); return }
   if (entry.step === 'onboarding' && !state.user) state.guest = true
   if (entry.step === 'auth' && entry.mode !== 'project') mode(false)
@@ -199,7 +203,8 @@ async function initialize() {
     state.config = null
     bindIdentity(null)
     renderProviders()
-    show(state.draft ? 'auth' : 'prompt',{focus:false})
+    if (purchaseTemplate) state.flowMode = 'signin'
+    show(state.draft || purchaseTemplate ? 'auth' : 'prompt',{focus:false})
     $('retry-config').hidden = false
     message('We couldn’t check account availability. Your idea is still here. Try again or continue without an account.',true)
   } finally { if (run === epoch) busy(false) }
@@ -220,7 +225,7 @@ async function authenticate(event) {
     const session = await api.session()
     if (run !== epoch) return
     $('account-password').value = ''
-    if (!signedIn(session)) { state.flowMode='verify';show('manage');message('Verification requested. Your idea is still here.');return }
+    if (!signedIn(session)) { state.flowMode='verify';show('manage');message('Verification requested. Check your inbox.');return }
     bindIdentity(session.user)
     state.guest = false
     if (reauthenticating) {
@@ -263,7 +268,7 @@ async function social(provider) {
     const url = safeSocialRedirect(response?.url,provider)
     if (!url) throw Error('Invalid redirect')
     // The API creates the provider's state/PKCE flow. The original prompt stays
-    // in sessionStorage and the callback contains only the /create location.
+    // in sessionStorage. The callback uses a fixed route and known entry flags.
     location.assign(url)
   } catch(error) {
     if (run === epoch) { message(accountErrorText(error),true); busy(false) }
@@ -325,7 +330,7 @@ for (const id of ['edit-idea','onboarding-edit']) $(id).addEventListener('click'
   promptInput.focus()
 })
 $('continue-guest').addEventListener('click',() => {
-  if (state.busy) return
+  if (state.busy || state.flowMode === 'signin' && purchaseTemplate) return
   if (!state.draft && state.flowMode !== 'project') { location.assign('/demo'); return }
   if (!persist({choices:applicationEntryPreferences(state.draft?.preferences || state.profilePreferences,{appEntry,guest:true}),ownerId:null})) return
   state.guest = true

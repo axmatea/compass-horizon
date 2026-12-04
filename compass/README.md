@@ -5,13 +5,13 @@ Public pages: index.html, demo.html, plan.html, studio.html and create.html.
 default-off without explicit configuration. Production at mycompass.world has
 Google and email/password sign-in with verified Resend email delivery; email
 verification and password recovery were tested on 16 November 2026. Private
-persistent storage and encrypted S3 backup/restore are verified. Payments remain
-off. See ../docs/PRODUCTION_SERVICES.md for current activation status and
+persistent storage and encrypted S3 backup/restore are verified. See
+../docs/PRODUCTION_SERVICES.md for current activation status and
 ../docs/ACCOUNT_FOUNDATION.md for the account architecture.
 The homepage is a curated template storefront for websites and mobile apps, with
 search, filters, live previews and explicit mobile-web/native-source editions.
-Purchases remain off; no prices or commercial terms are invented. See
-../docs/TEMPLATE_MARKETPLACE.md. Builder preserves **Start from an app** and
+One-time purchases use Stripe Checkout and signed payment confirmation before
+private download. See ../docs/TEMPLATE_MARKETPLACE.md for activation. Builder preserves **Start from an app** and
 **Start from an idea**, with reviewed or typed/dictated prompts through /create
 and optional onboarding. The reference planner accepts names/public links and creates an
 original project from user-selected sections or data fields; it does not fetch
@@ -83,5 +83,5 @@ See `../docs/GENERATION_COMPLETE.md`, `AUTH_COMPLETE.md`, `BILLING_COMPLETE.md`,
 `INTEGRATIONS_COMPLETE.md` and `DELIVERY_STATUS.md` for verified boundaries.
 Runtime dependencies include Better Auth, oauth4webapi, Stripe and the official
 S3 SDK. Tool integrations require their own explicit configuration. Production
-accounts and encrypted backups are configured; payments remain off. A deployment
+accounts and encrypted backups are configured. A deployment
 without account configuration does not activate accounts or cloud saves.
