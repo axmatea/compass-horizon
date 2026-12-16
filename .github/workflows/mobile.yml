@@ -6,6 +6,10 @@ on:
       - '.github/workflows/mobile.yml'
       - 'mobile/**'
       - 'compass/generation/mobile/**'
+      # Shared code used to materialize the Personal OS ZIP below.
+      - 'compass/generation/*.mjs'
+      - 'compass/generation/templates/lib/schema.mjs'
+      - 'compass/src/start/reference.mjs'
   workflow_dispatch:
 
 permissions:
@@ -121,12 +125,22 @@ jobs:
           SIMULATOR_DEVICE: ${{ steps.ios_startup.outputs.device }}
         run: |
           output="$RUNNER_TEMP/native-artifacts/ios-startup.png"
+          test ! -e "$output"
           if ! capture=$(xcrun simctl io "$SIMULATOR_DEVICE" screenshot "$output" 2>&1); then
             printf '%s\n' "$capture" >&2
-            [[ "$capture" == *'Cannot choose between'*'LCD (primary)'* ]]
-            xcrun simctl io "$SIMULATOR_DEVICE" screenshot --display=1 "$output"
+            # simctl may list (primary-1) before (primary). IDs vary by device.
+            display=$(printf '%s\n' "$capture" | awk '
+              /Cannot choose between [0-9]+ displays/ { multiple = 1 }
+              $1 ~ /^--display=[0-9]+$/ && /[[:space:]]\(primary\)([[:space:]]|$)/ {
+                primary = $1
+                count++
+              }
+              END { if (!multiple || count != 1) exit 1; print primary }
+            ')
+            xcrun simctl io "$SIMULATOR_DEVICE" screenshot "$display" "$output"
           fi
           test -s "$output"
+          test "$(od -An -tx1 -N8 "$output" | tr -d '[:space:]')" = 89504e470d0a1a0a
       - name: Compile and verify an Android QA APK
         id: android_build
         if: runner.os == 'Linux'

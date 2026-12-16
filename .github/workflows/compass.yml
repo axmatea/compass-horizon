@@ -23,3 +23,5 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npm audit --prefix compass --audit-level=low
+      - name: Verify workflow safeguards and simulator capture
+        run: ruby .github/ci/verify-workflows.rb
